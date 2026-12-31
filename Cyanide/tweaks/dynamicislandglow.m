@@ -36,6 +36,8 @@
 static const NSInteger kDIGOverlayTag = 0x4349474C;
 static const int kDIGMaxWindows = 64;
 
+static void dig_apply_pulse(uint64_t layer, float baseOpacity, BOOL pulse);
+
 static bool dig_send_double_main(uint64_t obj, const char *sel, double value)
 {
     if (!r_is_objc_ptr(obj)) return false;
