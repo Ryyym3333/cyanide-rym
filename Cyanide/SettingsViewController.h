@@ -49,6 +49,7 @@ typedef NS_ENUM(NSInteger, SettingsSection) {
     SectionLiquidGlass,
     SectionCarrierAlias,
     SectionCylinder,
+    SectionDynamicIslandGlow,
     SectionCount,
 };
 
@@ -154,6 +155,11 @@ extern NSString * const kSettingsCarrierAliasEnabled;
 extern NSString * const kSettingsCarrierAliasRules;
 extern NSString * const kSettingsCylinderEnabled;
 extern NSString * const kSettingsCylinderEffect;
+extern NSString * const kSettingsDynamicIslandGlowEnabled;
+extern NSString * const kSettingsDynamicIslandGlowColor;
+extern NSString * const kSettingsDynamicIslandGlowWidth;
+extern NSString * const kSettingsDynamicIslandGlowIntensity;
+extern NSString * const kSettingsDynamicIslandGlowPulse;
 extern NSString * const kSettingsSwitcherAutoCloseBundles;
 // Launch Options: Installer toggles apply at once when kernel access is saved.
 extern NSString * const kSettingsInstallRightAway;
