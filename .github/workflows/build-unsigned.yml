@@ -90,7 +90,7 @@ jobs:
             exit 0
           fi
           NOTES="RELEASE_NOTES_${VERSION}.md"
-          TITLE="Cyanide-rym ${VERSION} (Beta 8 fork)"
+          TITLE="Cyanide-rym ${VERSION} (fork)"
           if [ -f "$NOTES" ]; then
             gh release create "$TAG" "$IPA_PATH" SHA256SUMS.txt \
               --title "$TITLE" --notes-file "$NOTES" --target "$GITHUB_SHA"
