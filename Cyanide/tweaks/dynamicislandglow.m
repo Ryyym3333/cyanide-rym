@@ -115,6 +115,68 @@ static bool dig_window_frame(uint64_t view, CGRect *out)
                                   NULL, 0, NULL, 0);
 }
 
+static bool dig_double_main(uint64_t obj, const char *sel, double *out)
+{
+    if (!r_is_objc_ptr(obj) || !out) return false;
+    double value = 0.0;
+    bool ok = r_msg2_main_struct_ret(obj, sel, &value, sizeof(value),
+                                     NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    if (ok) *out = value;
+    return ok;
+}
+
+static bool dig_rect_main(uint64_t obj, const char *sel, CGRect *out)
+{
+    if (!r_is_objc_ptr(obj) || !out) return false;
+    memset(out, 0, sizeof(*out));
+    return r_msg2_main_struct_ret(obj, sel, out, sizeof(*out),
+                                  NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+}
+
+static void dig_class_name(uint64_t obj, char *out, size_t outLen)
+{
+    if (!out || outLen < 2) return;
+    out[0] = '\0';
+    if (!r_is_objc_ptr(obj)) return;
+    uint64_t name = r_dlsym_call(R_TIMEOUT, "object_getClassName",
+                                 obj, 0, 0, 0, 0, 0, 0, 0);
+    if (!name) return;
+    uint64_t copy = r_dlsym_call(R_TIMEOUT, "strdup",
+                                 name, 0, 0, 0, 0, 0, 0, 0);
+    if (!copy) return;
+    if (!remote_read_string(copy, out, outLen)) out[0] = '\0';
+    r_free(copy);
+}
+
+static bool dig_window_visible(uint64_t window)
+{
+    if (!r_is_objc_ptr(window)) return false;
+    if (r_responds_main(window, "isHidden") && dig_bool_main(window, "isHidden")) return false;
+    double alpha = 1.0;
+    if (dig_double_main(window, "alpha", &alpha) && alpha <= 0.01) return false;
+    CGRect frame = CGRectZero;
+    if (dig_rect_main(window, "frame", &frame)) {
+        if (frame.size.width <= 1.0 || frame.size.height <= 1.0) return false;
+    }
+    return true;
+}
+
+static bool dig_view_on_screen_in_window(uint64_t view, uint64_t window)
+{
+    if (!r_is_objc_ptr(view) || !r_is_objc_ptr(window)) return false;
+    uint64_t owner = r_msg2_main(view, "window", 0, 0, 0, 0);
+    if (owner != window) return false;
+    uint64_t current = view;
+    for (int depth = 0; depth < 16 && r_is_objc_ptr(current); depth++) {
+        if (r_responds_main(current, "isHidden") && dig_bool_main(current, "isHidden")) return false;
+        double alpha = 1.0;
+        if (dig_double_main(current, "alpha", &alpha) && alpha <= 0.01) return false;
+        if (current == window) return true;
+        current = r_msg2_main(current, "superview", 0, 0, 0, 0);
+    }
+    return false;
+}
+
 #pragma mark - Windows
 
 static void dig_add_window(uint64_t *out, int *count, int cap, uint64_t window)
@@ -231,83 +293,137 @@ static uint64_t dig_container_from_controller(uint64_t controller)
     return 0;
 }
 
-static uint64_t dig_find_container_fallback(uint64_t *windows, int windowCount)
+static double dig_candidate_score(uint64_t view, uint64_t window,
+                                   CGRect *frameOut, bool *visibleOut, bool *topOut)
 {
-    uint64_t containerCls = r_class("SBSystemApertureContainerView");
-    if (!r_is_objc_ptr(containerCls)) return 0;
+    if (frameOut) *frameOut = CGRectZero;
+    if (visibleOut) *visibleOut = false;
+    if (topOut) *topOut = false;
+    if (!r_is_objc_ptr(view)) return -1.0e9;
 
-    uint64_t candidates[32];
-    int candidateCount = 0;
-
-    // Prefer views hosted by SBSystemApertureWindow. If that class is absent or
-    // has no containers yet, try every window once.
-    bool apertureClassExists = r_is_objc_ptr(r_class("SBSystemApertureWindow"));
-    for (int pass = 0; pass < 2 && candidateCount == 0; pass++) {
-        bool onlyAperture = (pass == 0 && apertureClassExists);
-        for (int i = 0; i < windowCount && candidateCount < 32; i++) {
-            if (onlyAperture && !dig_obj_is_named_class(windows[i], "SBSystemApertureWindow"))
-                continue;
-            int got = sb_collect_views_main(windows[i], containerCls,
-                                            candidates + candidateCount,
-                                            32 - candidateCount);
-            if (got > 0) candidateCount += got;
-        }
-    }
-    if (candidateCount == 0) return 0;
+    CGRect frame = CGRectZero;
+    if (!dig_window_frame(view, &frame)) return -1.0e9;
+    if (frameOut) *frameOut = frame;
 
     double screenWidth = UIScreen.mainScreen.bounds.size.width;
     if (!(screenWidth >= 100.0 && screenWidth <= 2000.0)) screenWidth = 390.0;
+    double w = frame.size.width, h = frame.size.height;
+    bool reasonable = (w >= 15.0 && h >= 8.0 && w <= 800.0 && h <= 320.0);
+    bool top = reasonable && frame.origin.y >= -40.0 && frame.origin.y <= 120.0;
 
-    uint64_t best = 0;
-    double bestScore = -1.0e9;
-    for (int i = 0; i < candidateCount; i++) {
-        uint64_t view = candidates[i];
-        if (!r_is_objc_ptr(view)) continue;
-        if (r_responds_main(view, "isHidden") && dig_bool_main(view, "isHidden")) continue;
+    bool visible = r_is_objc_ptr(window) &&
+        dig_window_visible(window) &&
+        dig_view_on_screen_in_window(view, window);
+    if (visibleOut) *visibleOut = visible;
+    if (topOut) *topOut = top;
 
-        CGRect frame;
-        if (!dig_window_frame(view, &frame)) continue;
-        double w = frame.size.width;
-        double h = frame.size.height;
-        if (!(w >= 20.0 && h >= 10.0 && w <= 800.0 && h <= 320.0)) continue;
-
-        double y = frame.origin.y;
-        if (y < -30.0 || y > 110.0) continue;
-        double dx = fabs((frame.origin.x + w / 2.0) - screenWidth / 2.0);
-        double score = 1000.0 - dx * 4.0 - fabs(y - 16.0) * 2.0 + (w * h / 500.0);
-        if (w <= 200.0 && h <= 70.0) score += 200.0;
-        if (score > bestScore) {
-            bestScore = score;
-            best = view;
-        }
-    }
-    return best;
+    double dx = fabs((frame.origin.x + w / 2.0) - screenWidth / 2.0);
+    double score = 0.0;
+    if (visible) score += 10000.0;
+    if (top) score += 1000.0 - dx * 4.0 - fabs(frame.origin.y - 16.0) * 2.0;
+    if (w <= 220.0 && h <= 80.0) score += 200.0;
+    if (visible && !top) score -= 5000.0;
+    return score;
 }
 
-static uint64_t dig_find_target(uint64_t *windows, int windowCount, NSString **sourceOut)
+static void dig_log_candidate(const char *kind, uint64_t target, uint64_t window,
+                              CGRect frame, bool visible, bool top, double score)
 {
+    char targetClass[96] = {0}, windowClass[96] = {0};
+    dig_class_name(target, targetClass, sizeof(targetClass));
+    dig_class_name(window, windowClass, sizeof(windowClass));
+    double level = 0.0;
+    bool haveLevel = dig_double_main(window, "windowLevel", &level);
+    printf("[DIG] candidate kind=%s window=%s level=%.1f target=%s target=0x%llx window=0x%llx frame=(%.1f,%.1f %.1fx%.1f) visible=%d top=%d score=%.1f\n",
+           kind ?: "?",
+           windowClass[0] ? windowClass : "?",
+           haveLevel ? level : 0.0,
+           targetClass[0] ? targetClass : "?",
+           (unsigned long long)target,
+           (unsigned long long)window,
+           frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+           visible ? 1 : 0, top ? 1 : 0, score);
+}
+
+static uint64_t dig_find_target(uint64_t *windows, int windowCount,
+                                uint64_t *windowOut, CGRect *frameOut,
+                                NSString **sourceOut)
+{
+    if (windowOut) *windowOut = 0;
+    if (frameOut) *frameOut = CGRectZero;
     if (sourceOut) *sourceOut = @"none";
+
+    uint64_t apertureClass = r_class("SBSystemApertureWindow");
+    bool hasApertureClass = r_is_objc_ptr(apertureClass);
+
+    uint64_t best = 0, bestWindow = 0;
+    CGRect bestFrame = CGRectZero;
+    double bestScore = -1.0e9;
+    const char *bestSource = NULL;
+
     uint64_t controllerCls = r_class("SBSystemApertureViewController");
     if (r_is_objc_ptr(controllerCls)) {
         for (int i = 0; i < windowCount; i++) {
             uint64_t window = windows[i];
+            if (hasApertureClass && !dig_obj_is_class(window, apertureClass)) continue;
             if (!r_responds_main(window, "rootViewController")) continue;
             uint64_t root = r_msg2_main(window, "rootViewController", 0, 0, 0, 0);
             uint64_t controller = dig_find_controller(root, controllerCls, 0);
             if (!r_is_objc_ptr(controller)) continue;
             uint64_t target = dig_container_from_controller(controller);
-            if (r_is_objc_ptr(target)) {
-                if (sourceOut) *sourceOut = @"primary container";
-                return target;
+            if (!r_is_objc_ptr(target)) continue;
+
+            uint64_t targetWindow = r_msg2_main(target, "window", 0, 0, 0, 0);
+            if (!r_is_objc_ptr(targetWindow)) targetWindow = window;
+            CGRect frame = CGRectZero;
+            bool visible = false, top = false;
+            double score = dig_candidate_score(target, targetWindow, &frame, &visible, &top);
+            dig_log_candidate("controller", target, targetWindow, frame, visible, top, score);
+            if (score > bestScore) {
+                bestScore = score;
+                best = target;
+                bestWindow = targetWindow;
+                bestFrame = frame;
+                bestSource = "primary container";
             }
         }
     }
-    uint64_t fallback = dig_find_container_fallback(windows, windowCount);
-    if (r_is_objc_ptr(fallback)) {
-        if (sourceOut) *sourceOut = @"container by geometry";
-        return fallback;
+
+    uint64_t containerCls = r_class("SBSystemApertureContainerView");
+    if (r_is_objc_ptr(containerCls)) {
+        uint64_t candidates[32];
+        int candidateCount = 0;
+        for (int i = 0; i < windowCount && candidateCount < 32; i++) {
+            uint64_t window = windows[i];
+            if (hasApertureClass && !dig_obj_is_class(window, apertureClass)) continue;
+            int got = sb_collect_views_main(window, containerCls,
+                                            candidates + candidateCount,
+                                            32 - candidateCount);
+            if (got > 0) candidateCount += got;
+        }
+        for (int i = 0; i < candidateCount; i++) {
+            uint64_t target = candidates[i];
+            uint64_t targetWindow = r_msg2_main(target, "window", 0, 0, 0, 0);
+            if (!r_is_objc_ptr(targetWindow)) continue;
+            CGRect frame = CGRectZero;
+            bool visible = false, top = false;
+            double score = dig_candidate_score(target, targetWindow, &frame, &visible, &top);
+            dig_log_candidate("container", target, targetWindow, frame, visible, top, score);
+            if (score > bestScore) {
+                bestScore = score;
+                best = target;
+                bestWindow = targetWindow;
+                bestFrame = frame;
+                bestSource = "container by geometry";
+            }
+        }
     }
-    return 0;
+
+    if (!r_is_objc_ptr(best)) return 0;
+    if (windowOut) *windowOut = bestWindow;
+    if (frameOut) *frameOut = bestFrame;
+    if (sourceOut) *sourceOut = [NSString stringWithUTF8String:bestSource ?: "target"];
+    return best;
 }
 
 #pragma mark - Overlay lifecycle
@@ -441,11 +557,20 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
     }
 
     NSString *source = @"none";
-    uint64_t target = dig_find_target(windows, windowCount, &source);
+    uint64_t overlayWindow = 0;
+    CGRect overlayFrame = CGRectZero;
+    uint64_t target = dig_find_target(windows, windowCount, &overlayWindow, &overlayFrame, &source);
     if (!r_is_objc_ptr(target)) {
         printf("[DIG] Dynamic Island container not found (windows=%d fundamental class missing or island not built)\n",
                windowCount);
         log_user("[DIG] The Dynamic Island could not be found on this SpringBoard build. Nothing changed.\n");
+        return false;
+    }
+    if (!r_is_objc_ptr(overlayWindow)) overlayWindow = r_msg2_main(target, "window", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(overlayWindow)) {
+        printf("[DIG] Dynamic Island target has no host window (target=0x%llx)\n",
+               (unsigned long long)target);
+        log_user("[DIG] The Dynamic Island container was found but its window is missing. Nothing changed.\n");
         return false;
     }
     int oldRemoved = dig_remove_overlays(windows, windowCount);
@@ -455,6 +580,14 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
         printf("[DIG] Dynamic Island container has empty bounds\n");
         log_user("[DIG] The Dynamic Island container was found but has no size yet. Wait a moment and run again.\n");
         return false;
+    }
+    if (!(overlayFrame.size.width >= 1.0 && overlayFrame.size.height >= 1.0)) {
+        if (!dig_window_frame(target, &overlayFrame)) overlayFrame = bounds;
+    }
+    // Keep the ring within the host window even if the container's coordinate
+    // conversion produced an unexpected result.
+    if (overlayFrame.size.width < 1.0 || overlayFrame.size.height < 1.0) {
+        overlayFrame = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
     }
 
     uint64_t UIViewCls = r_class("UIView");
@@ -472,9 +605,7 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
     r_msg2_main(overlay, "setUserInteractionEnabled:", 0, 0, 0, 0);
     r_msg2_main(overlay, "setOpaque:", 0, 0, 0, 0);
     r_msg2_main(overlay, "setTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
-    // UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight
-    r_msg2_main(overlay, "setAutoresizingMask:", (uint64_t)(2 | 16), 0, 0, 0);
-    CGRect overlayFrame = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+    r_msg2_main(overlay, "setAutoresizingMask:", 0, 0, 0, 0);
     dig_send_rect_main(overlay, "setFrame:", overlayFrame);
 
     uint64_t clearColor = r_msg2_main(UIColorCls, "clearColor", 0, 0, 0, 0);
@@ -521,19 +652,36 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
     dig_send_double_main(layer, "setZPosition:", 1000.0);
 
     r_msg2_main(overlay, "setHidden:", 0, 0, 0, 0);
-    r_msg2_main(target, "addSubview:", overlay, 0, 0, 0);
-    r_msg2_main(target, "bringSubviewToFront:", overlay, 0, 0, 0);
+    // Add to the host window, not the container: SpringBoard's Dynamic Island
+    // container draws its own content/curtain above ordinary subviews, but a
+    // view added to the aperture window itself stays visible above everything
+    // in that window.
+    r_msg2_main(overlayWindow, "addSubview:", overlay, 0, 0, 0);
+    r_msg2_main(overlayWindow, "bringSubviewToFront:", overlay, 0, 0, 0);
     dig_apply_pulse(layer, shadowOpacity, pulse);
     r_release(color);
+
+    uint64_t addedSuperview = r_msg2_main(overlay, "superview", 0, 0, 0, 0);
+    uint64_t foundAfter = r_msg2_main(overlayWindow, "viewWithTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
+    char targetClass[96] = {0}, hostClass[96] = {0};
+    dig_class_name(target, targetClass, sizeof(targetClass));
+    dig_class_name(overlayWindow, hostClass, sizeof(hostClass));
     r_release(overlay);
 
-    printf("[DIG] applied source=%s windows=%d oldRemoved=%d target=0x%llx bounds=%.1fx%.1f color=#%02X%02X%02X width=%ld intensity=%ld pulse=%d\n",
+    printf("[DIG] applied source=%s windows=%d oldRemoved=%d target=%s target=0x%llx bounds=%.1fx%.1f host=%s host=0x%llx frame=(%.1f,%.1f %.1fx%.1f) added=%d found=%d color=#%02X%02X%02X width=%ld intensity=%ld pulse=%d\n",
            source.UTF8String ?: "unknown",
            windowCount,
            oldRemoved,
+           targetClass[0] ? targetClass : "?",
            (unsigned long long)target,
            bounds.size.width,
            bounds.size.height,
+           hostClass[0] ? hostClass : "?",
+           (unsigned long long)overlayWindow,
+           overlayFrame.origin.x, overlayFrame.origin.y,
+           overlayFrame.size.width, overlayFrame.size.height,
+           addedSuperview == overlayWindow ? 1 : 0,
+           foundAfter == overlay ? 1 : 0,
            (unsigned)lround(r * 255.0),
            (unsigned)lround(g * 255.0),
            (unsigned)lround(b * 255.0),

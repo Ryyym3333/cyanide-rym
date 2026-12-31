@@ -9,7 +9,7 @@ This repository is a fork of **Cyanide Terminus Beta 9** (version 2.0.11, upstre
   - rim width 1–16 pt,
   - glow intensity 0–100%,
   - optional pulse animation.
-- The tweak is implemented as a transient overlay view/layer placed into SpringBoard's own Dynamic Island container (`SBSystemApertureContainerView`) through RemoteCall. It needs no hooks or runtime injection, persists after Cyanide closes, and is removed cleanly by turning the tweak off and running Cyanide.
+- The tweak is implemented as a transient overlay view added to SpringBoard's Dynamic Island window (`SBSystemApertureWindow`) above the island container through RemoteCall. It needs no hooks or runtime injection, persists after Cyanide closes, and is removed cleanly by turning the tweak off and running Cyanide.
 - The Cyanide name, icon, English UI and upstream tweaks (including Cylinder) are kept. Aion branding, Japanese UI and Aion-specific TweakLoader/3 App Bypass are not included.
 
 ## Build
