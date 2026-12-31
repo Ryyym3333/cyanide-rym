@@ -125,6 +125,25 @@ static bool dig_double_main(uint64_t obj, const char *sel, double *out)
     return ok;
 }
 
+static bool dig_float_main(uint64_t obj, const char *sel, float *out)
+{
+    if (!r_is_objc_ptr(obj) || !out) return false;
+    float value = 0.0f;
+    bool ok = r_msg2_main_struct_ret(obj, sel, &value, sizeof(value),
+                                     NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    if (ok) *out = value;
+    return ok;
+}
+
+static bool dig_int_main(uint64_t obj, const char *sel, int64_t *out)
+{
+    if (!r_is_objc_ptr(obj) || !out) return false;
+    uint64_t value = r_msg2_main(obj, sel, 0, 0, 0, 0);
+    bool ok = r_last_main_ok();
+    if (ok && out) *out = (int64_t)value;
+    return ok;
+}
+
 static bool dig_rect_main(uint64_t obj, const char *sel, CGRect *out)
 {
     if (!r_is_objc_ptr(obj) || !out) return false;
@@ -238,6 +257,13 @@ static int dig_collect_windows(uint64_t *out, int cap)
 
     uint64_t mainScene = r_main_window_scene();
     dig_append_windows_from_object(mainScene, out, &count, cap);
+
+    uint64_t assocKey = r_sel("cyanideDynamicIslandGlowWindow");
+    if (assocKey) {
+        uint64_t overlayWindow = r_dlsym_call(R_TIMEOUT, "objc_getAssociatedObject",
+                                              app, assocKey, 0, 0, 0, 0, 0, 0);
+        dig_add_window(out, &count, cap, overlayWindow);
+    }
     return count;
 }
 
@@ -428,18 +454,71 @@ static uint64_t dig_find_target(uint64_t *windows, int windowCount,
 
 #pragma mark - Overlay lifecycle
 
-static int dig_remove_overlays(uint64_t *windows, int windowCount)
+static int dig_remove_overlays(uint64_t *windows, int windowCount, uint64_t app)
 {
     int removed = 0;
+    if (r_is_objc_ptr(app)) {
+        uint64_t assocKey = r_sel("cyanideDynamicIslandGlowWindow");
+        if (assocKey) {
+            uint64_t overlayWindow = r_dlsym_call(R_TIMEOUT, "objc_getAssociatedObject",
+                                                  app, assocKey, 0, 0, 0, 0, 0, 0);
+            if (r_is_objc_ptr(overlayWindow)) {
+                r_msg2_main(overlayWindow, "setHidden:", 1, 0, 0, 0);
+                r_msg2_main(overlayWindow, "removeFromSuperview", 0, 0, 0, 0);
+                r_dlsym_call(R_TIMEOUT, "objc_setAssociatedObject",
+                             app, assocKey, 0, 1, 0, 0, 0, 0);
+                removed++;
+            }
+        }
+    }
     for (int i = 0; i < windowCount; i++) {
+        uint64_t window = windows[i];
+        if (!r_is_objc_ptr(window)) continue;
+        int64_t windowTag = 0;
+        if (dig_int_main(window, "tag", &windowTag) && windowTag == kDIGOverlayTag) {
+            r_msg2_main(window, "setHidden:", 1, 0, 0, 0);
+            r_msg2_main(window, "removeFromSuperview", 0, 0, 0, 0);
+            removed++;
+            continue;
+        }
         for (int pass = 0; pass < 8; pass++) {
-            uint64_t overlay = r_msg2_main(windows[i], "viewWithTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
+            uint64_t overlay = r_msg2_main(window, "viewWithTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
             if (!r_is_objc_ptr(overlay)) break;
             r_msg2_main(overlay, "removeFromSuperview", 0, 0, 0, 0);
             removed++;
         }
     }
     return removed;
+}
+
+static void dig_set_container_border(uint64_t target, uint64_t cgColor,
+                                     double width, float shadowOpacity,
+                                     double shadowRadius, bool enable)
+{
+    if (!r_is_objc_ptr(target)) return;
+    uint64_t layer = r_msg2_main(target, "layer", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(layer)) return;
+    if (!enable) {
+        dig_send_double_main(layer, "setBorderWidth:", 0.0);
+        dig_send_float_main(layer, "setShadowOpacity:", 0.0f);
+        dig_send_double_main(layer, "setShadowRadius:", 0.0);
+        return;
+    }
+    uint64_t continuous = r_nsstr_retained("continuous");
+    if (r_is_objc_ptr(continuous)) {
+        r_msg2_main(layer, "setCornerCurve:", continuous, 0, 0, 0);
+        r_release(continuous);
+    }
+    r_msg2_main(layer, "setMasksToBounds:", 0, 0, 0, 0);
+    dig_send_double_main(layer, "setCornerRadius:", 1000.0);
+    dig_send_double_main(layer, "setBorderWidth:", width);
+    if (cgColor) {
+        r_msg2_main(layer, "setBorderColor:", cgColor, 0, 0, 0);
+        r_msg2_main(layer, "setShadowColor:", cgColor, 0, 0, 0);
+    }
+    dig_send_float_main(layer, "setShadowOpacity:", shadowOpacity);
+    dig_send_double_main(layer, "setShadowRadius:", shadowRadius);
+    dig_send_size_main(layer, "setShadowOffset:", CGSizeMake(0.0, 0.0));
 }
 
 static void dig_apply_pulse(uint64_t layer, float baseOpacity, BOOL pulse)
@@ -555,6 +634,8 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
         log_user("[DIG] No SpringBoard windows found. Nothing changed.\n");
         return false;
     }
+    uint64_t appCls = r_class("UIApplication");
+    uint64_t app = r_is_objc_ptr(appCls) ? r_msg2_main(appCls, "sharedApplication", 0, 0, 0, 0) : 0;
 
     NSString *source = @"none";
     uint64_t overlayWindow = 0;
@@ -573,7 +654,8 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
         log_user("[DIG] The Dynamic Island container was found but its window is missing. Nothing changed.\n");
         return false;
     }
-    int oldRemoved = dig_remove_overlays(windows, windowCount);
+    int oldRemoved = dig_remove_overlays(windows, windowCount, app);
+    dig_set_container_border(target, 0, 0.0, 0.0f, 0.0, false);
 
     CGRect bounds;
     if (!dig_bounds(target, &bounds) || bounds.size.width < 1.0 || bounds.size.height < 1.0) {
@@ -592,46 +674,106 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
 
     uint64_t UIViewCls = r_class("UIView");
     uint64_t UIColorCls = r_class("UIColor");
-    if (!r_is_objc_ptr(UIViewCls) || !r_is_objc_ptr(UIColorCls)) return false;
+    uint64_t UIWindowCls = r_class("UIWindow");
+    if (!r_is_objc_ptr(UIViewCls) || !r_is_objc_ptr(UIColorCls) || !r_is_objc_ptr(UIWindowCls)) {
+        return false;
+    }
+
+    uint64_t clearColor = r_msg2_main(UIColorCls, "clearColor", 0, 0, 0, 0);
+    uint64_t color = r_msg2_main_raw(UIColorCls, "colorWithRed:green:blue:alpha:",
+                                     &r, sizeof(r), &g, sizeof(g), &b, sizeof(b), &a, sizeof(a));
+    if (r_is_objc_ptr(color)) color = r_msg2_main(color, "retain", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(color) || !r_is_objc_ptr(clearColor)) {
+        printf("[DIG] Could not create colors (%.3f, %.3f, %.3f, %.3f)\n", r, g, b, a);
+        if (r_is_objc_ptr(color)) r_release(color);
+        return false;
+    }
+
+    // Convert the island container's frame from its window coordinates to
+    // screen coordinates, then place a dedicated click-through UIWindow over
+    // it. This window sits above SpringBoard's aperture windows, so the glow
+    // cannot be covered by the island's own content views.
+    uint64_t hostWindow = overlayWindow;
+    CGRect hostFrame = CGRectZero;
+    if (dig_rect_main(hostWindow, "frame", &hostFrame)) {
+        overlayFrame.origin.x += hostFrame.origin.x;
+        overlayFrame.origin.y += hostFrame.origin.y;
+    }
+    if (overlayFrame.size.width < 1.0 || overlayFrame.size.height < 1.0) {
+        overlayFrame = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+    }
+
+    uint64_t scene = 0;
+    if (r_is_objc_ptr(hostWindow)) {
+        scene = r_msg2_main(hostWindow, "windowScene", 0, 0, 0, 0);
+    }
+    if (!r_is_objc_ptr(scene) && r_is_objc_ptr(app) && r_responds_main(app, "keyWindow")) {
+        uint64_t keyWin = r_msg2_main(app, "keyWindow", 0, 0, 0, 0);
+        if (r_is_objc_ptr(keyWin)) scene = r_msg2_main(keyWin, "windowScene", 0, 0, 0, 0);
+    }
+    if (!r_is_objc_ptr(scene)) scene = r_main_window_scene();
+
+    uint64_t winAlloc = r_msg2_main(UIWindowCls, "alloc", 0, 0, 0, 0);
+    uint64_t win = 0;
+    if (r_is_objc_ptr(winAlloc)) {
+        win = r_is_objc_ptr(scene)
+            ? r_msg2_main(winAlloc, "initWithWindowScene:", scene, 0, 0, 0)
+            : r_msg2_main(winAlloc, "init", 0, 0, 0, 0);
+    }
+    if (!r_is_objc_ptr(win)) {
+        printf("[DIG] Could not create overlay window (scene=0x%llx)\n", (unsigned long long)scene);
+        r_release(color);
+        return false;
+    }
+
+    r_msg2_main(win, "setBackgroundColor:", clearColor, 0, 0, 0);
+    r_msg2_main(win, "setUserInteractionEnabled:", 0, 0, 0, 0);
+    r_msg2_main(win, "setMultipleTouchEnabled:", 0, 0, 0, 0);
+    r_msg2_main(win, "setExclusiveTouch:", 0, 0, 0, 0);
+    static const char * const ignoreSelectors[] = {
+        "_setWindowIgnoresHitTest:",
+        "setWindowIgnoresHitTest:",
+        "_setIgnoresHitTesting:",
+        "setIgnoresHitTesting:",
+        "setIgnoresHitTest:",
+    };
+    for (size_t i = 0; i < sizeof(ignoreSelectors) / sizeof(ignoreSelectors[0]); i++) {
+        if (r_responds_main(win, ignoreSelectors[i]))
+            r_msg2_main(win, ignoreSelectors[i], 1, 0, 0, 0);
+    }
+    r_msg2_main(win, "setTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
+    dig_send_rect_main(win, "setFrame:", overlayFrame);
+    dig_send_double_main(win, "setWindowLevel:", 1090.0);
 
     uint64_t allocated = r_msg2_main(UIViewCls, "alloc", 0, 0, 0, 0);
     uint64_t overlay = r_is_objc_ptr(allocated)
         ? r_msg2_main(allocated, "init", 0, 0, 0, 0) : 0;
     if (!r_is_objc_ptr(overlay)) {
-        printf("[DIG] Could not create overlay view\n");
+        printf("[DIG] Could not create glow view\n");
+        r_release(win);
+        r_release(color);
         return false;
     }
-
     r_msg2_main(overlay, "setUserInteractionEnabled:", 0, 0, 0, 0);
     r_msg2_main(overlay, "setOpaque:", 0, 0, 0, 0);
     r_msg2_main(overlay, "setTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
-    r_msg2_main(overlay, "setAutoresizingMask:", 0, 0, 0, 0);
-    dig_send_rect_main(overlay, "setFrame:", overlayFrame);
-
-    uint64_t clearColor = r_msg2_main(UIColorCls, "clearColor", 0, 0, 0, 0);
-    if (r_is_objc_ptr(clearColor)) {
-        r_msg2_main(overlay, "setBackgroundColor:", clearColor, 0, 0, 0);
-    }
-
-    uint64_t color = r_msg2_main_raw(UIColorCls, "colorWithRed:green:blue:alpha:",
-                                     &r, sizeof(r), &g, sizeof(g), &b, sizeof(b), &a, sizeof(a));
-    if (r_is_objc_ptr(color)) color = r_msg2_main(color, "retain", 0, 0, 0, 0);
-    if (!r_is_objc_ptr(color)) {
-        printf("[DIG] Could not create UIColor (%.3f, %.3f, %.3f, %.3f)\n", r, g, b, a);
-        r_release(overlay);
-        return false;
-    }
+    r_msg2_main(overlay, "setAutoresizingMask:", (uint64_t)(2 | 16), 0, 0, 0);
+    r_msg2_main(overlay, "setBackgroundColor:", clearColor, 0, 0, 0);
+    dig_send_rect_main(overlay, "setFrame:", CGRectMake(0.0, 0.0,
+                                                        overlayFrame.size.width,
+                                                        overlayFrame.size.height));
 
     uint64_t layer = r_msg2_main(overlay, "layer", 0, 0, 0, 0);
     uint64_t cgColor = r_is_objc_ptr(layer) ? r_msg2_main(color, "CGColor", 0, 0, 0, 0) : 0;
     if (!r_is_objc_ptr(layer) || !cgColor) {
-        printf("[DIG] Could not get overlay layer/CGColor\n");
-        r_release(color);
+        printf("[DIG] Could not get glow layer/CGColor\n");
         r_release(overlay);
+        r_release(win);
+        r_release(color);
         return false;
     }
 
-    double cornerRadius = 1000.0; // CALayer clamps to half the smaller side, so it follows resizes
+    double cornerRadius = 1000.0;
     float shadowOpacity = (float)intensityPct / 100.0f;
     double shadowRadius = 3.0 + (double)width * 2.0 + ((double)intensityPct / 100.0) * 3.0;
     if (shadowRadius > 36.0) shadowRadius = 36.0;
@@ -652,23 +794,49 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
     dig_send_double_main(layer, "setZPosition:", 1000.0);
 
     r_msg2_main(overlay, "setHidden:", 0, 0, 0, 0);
-    // Add to the host window, not the container: SpringBoard's Dynamic Island
-    // container draws its own content/curtain above ordinary subviews, but a
-    // view added to the aperture window itself stays visible above everything
-    // in that window.
-    r_msg2_main(overlayWindow, "addSubview:", overlay, 0, 0, 0);
-    r_msg2_main(overlayWindow, "bringSubviewToFront:", overlay, 0, 0, 0);
+    r_msg2_main(win, "addSubview:", overlay, 0, 0, 0);
+    r_msg2_main(win, "setHidden:", 0, 0, 0, 0);
+    uint64_t assocKey = r_sel("cyanideDynamicIslandGlowWindow");
+    if (assocKey) {
+        r_dlsym_call(R_TIMEOUT, "objc_setAssociatedObject",
+                     app, assocKey, win, 1, 0, 0, 0, 0);
+    }
     dig_apply_pulse(layer, shadowOpacity, pulse);
-    r_release(color);
 
-    uint64_t addedSuperview = r_msg2_main(overlay, "superview", 0, 0, 0, 0);
-    uint64_t foundAfter = r_msg2_main(overlayWindow, "viewWithTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
+    // Also draw the rim on SpringBoard's own Dynamic Island container layer.
+    // That layer follows the island when it expands or changes size. Some
+    // system builds draw container subviews above this border; the dedicated
+    // window above covers those cases.
+    dig_set_container_border(target, cgColor, (double)width, shadowOpacity, shadowRadius, true);
+    double containerBorder = -1.0;
+    float containerShadow = -1.0f;
+    uint64_t targetLayer = r_msg2_main(target, "layer", 0, 0, 0, 0);
+    bool haveContainerBorder = r_is_objc_ptr(targetLayer) && dig_double_main(targetLayer, "borderWidth", &containerBorder);
+    bool haveContainerShadow = r_is_objc_ptr(targetLayer) && dig_float_main(targetLayer, "shadowOpacity", &containerShadow);
+
+    // Readback for diagnostics: confirms both the view properties and that the
+    // window really came up in SpringBoard.
+    double rbLevel = -1.0, rbBorder = -1.0, rbRadius = -1.0;
+    float rbShadow = -1.0f;
+    bool haveLevel = dig_double_main(win, "windowLevel", &rbLevel);
+    bool hidden = r_responds_main(win, "isHidden") && dig_bool_main(win, "isHidden");
+    bool haveBorder = dig_double_main(layer, "borderWidth", &rbBorder);
+    bool haveRadius = dig_double_main(layer, "cornerRadius", &rbRadius);
+    bool haveShadow = dig_float_main(layer, "shadowOpacity", &rbShadow);
+    uint64_t winSuperview = r_msg2_main(win, "superview", 0, 0, 0, 0);
+    uint64_t winScene = r_msg2_main(win, "windowScene", 0, 0, 0, 0);
+    uint64_t glowSuperview = r_msg2_main(overlay, "superview", 0, 0, 0, 0);
+    uint64_t glowWindow = r_msg2_main(overlay, "window", 0, 0, 0, 0);
+    uint64_t foundGlow = r_msg2_main(win, "viewWithTag:", (uint64_t)kDIGOverlayTag, 0, 0, 0);
+    r_release(overlay);
+    r_release(color);
+    r_release(win);
+
     char targetClass[96] = {0}, hostClass[96] = {0};
     dig_class_name(target, targetClass, sizeof(targetClass));
     dig_class_name(overlayWindow, hostClass, sizeof(hostClass));
-    r_release(overlay);
 
-    printf("[DIG] applied source=%s windows=%d oldRemoved=%d target=%s target=0x%llx bounds=%.1fx%.1f host=%s host=0x%llx frame=(%.1f,%.1f %.1fx%.1f) added=%d found=%d color=#%02X%02X%02X width=%ld intensity=%ld pulse=%d\n",
+    printf("[DIG] applied mode=window source=%s windows=%d oldRemoved=%d target=%s target=0x%llx bounds=%.1fx%.1f host=%s host=0x%llx islandFrame=(%.1f,%.1f %.1fx%.1f) win=0x%llx scene=0x%llx winSuperview=%d winHidden=%d winSceneMatch=%d level=%s%.1f glowSuper=%d glowWin=%d found=%d border=%s%.1f radius=%s%.1f shadow=%s%.2f cborder=%s%.1f cshadow=%s%.2f color=#%02X%02X%02X width=%ld intensity=%ld pulse=%d\n",
            source.UTF8String ?: "unknown",
            windowCount,
            oldRemoved,
@@ -680,8 +848,20 @@ bool dynamicislandglow_apply_in_session(NSString *hexColor,
            (unsigned long long)overlayWindow,
            overlayFrame.origin.x, overlayFrame.origin.y,
            overlayFrame.size.width, overlayFrame.size.height,
-           addedSuperview == overlayWindow ? 1 : 0,
-           foundAfter == overlay ? 1 : 0,
+           (unsigned long long)win,
+           (unsigned long long)winScene,
+           winSuperview ? 1 : 0,
+           hidden ? 1 : 0,
+           (winScene == scene) ? 1 : 0,
+           haveLevel ? "" : "?", rbLevel,
+           glowSuperview == win ? 1 : 0,
+           glowWindow == win ? 1 : 0,
+           foundGlow == overlay ? 1 : 0,
+           haveBorder ? "" : "?", rbBorder,
+           haveRadius ? "" : "?", rbRadius,
+           haveShadow ? "" : "?", rbShadow,
+           haveContainerBorder ? "" : "?", containerBorder,
+           haveContainerShadow ? "" : "?", containerShadow,
            (unsigned)lround(r * 255.0),
            (unsigned)lround(g * 255.0),
            (unsigned)lround(b * 255.0),
@@ -701,8 +881,15 @@ bool dynamicislandglow_stop_in_session(void)
         printf("[DIG] stop: no SpringBoard windows\n");
         return false;
     }
-    int removed = dig_remove_overlays(windows, windowCount);
-    printf("[DIG] stop removed=%d windows=%d\n", removed, windowCount);
+    uint64_t appCls = r_class("UIApplication");
+    uint64_t app = r_is_objc_ptr(appCls) ? r_msg2_main(appCls, "sharedApplication", 0, 0, 0, 0) : 0;
+    uint64_t targetWindow = 0;
+    CGRect targetFrame = CGRectZero;
+    NSString *source = @"none";
+    uint64_t target = dig_find_target(windows, windowCount, &targetWindow, &targetFrame, &source);
+    if (r_is_objc_ptr(target)) dig_set_container_border(target, 0, 0.0, 0.0f, 0.0, false);
+    int removed = dig_remove_overlays(windows, windowCount, app);
+    printf("[DIG] stop removed=%d windows=%d container=%d\n", removed, windowCount, r_is_objc_ptr(target) ? 1 : 0);
     if (removed > 0) {
         log_user("[DIG] Dynamic Island Glow is off.\n");
     }
