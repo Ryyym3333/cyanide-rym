@@ -136,6 +136,7 @@ static const NSInteger kSecCarPlay          = SectionCarPlay;
 static const NSInteger kSecSwitcherAutoClose = SectionSwitcherAutoClose;
 static const NSInteger kSecCarrierAlias     = SectionCarrierAlias;
 static const NSInteger kSecCylinder         = SectionCylinder;
+static const NSInteger kSecDynamicIslandGlow = SectionDynamicIslandGlow;
 
 + (NSArray<Package *> *)allPackages
 {
@@ -428,6 +429,19 @@ static const NSInteger kSecCylinder         = SectionCylinder;
                                           isNew:YES];
         cylinder.settingsSection = kSecCylinder;
 
+        Package *dynamicIslandGlow = [[Package alloc] initWithIdentifier:@"com.ryym.dynamic-island-glow"
+                                           name:@"Dynamic Island Glow"
+                               shortDescription:@"Colored rim and glow around the Dynamic Island"
+                                longDescription:@"Adds a colored glowing rim around the Dynamic Island, with adjustable rim width, glow intensity and an optional pulse. Choose any color from the color picker in the tweak's settings.\n\nThe glow is a small overlay view placed into SpringBoard's own Dynamic Island container through RemoteCall, so it stays after Cyanide closes and follows the island as it expands. It does not hook or replace any system method, and turning it off removes only the overlay. A respring removes it until the next Cyanide run.\n\nFork addition by Ryyym3333, based on Cyanide Terminus Beta 9 by kolbicz and the Cyanide contributors."
+                                        version:@"1.0"
+                                         author:@"Ryyym3333"
+                                       category:@"SpringBoard"
+                                     symbolName:@"sparkles"
+                                           kind:PackageInstallKindToggle
+                                     enabledKey:kSettingsDynamicIslandGlowEnabled
+                                          isNew:YES];
+        dynamicIslandGlow.settingsSection = kSecDynamicIslandGlow;
+
         Package *quickLoader = [[Package alloc] initWithIdentifier:@"com.darksword.quickloader"
                                            name:@"QuickLoader"
                                shortDescription:@"Executes custom .js code"
@@ -613,6 +627,7 @@ static const NSInteger kSecCylinder         = SectionCylinder;
             lockedPreviews,
             carrierAlias,
             cylinder,
+            dynamicIslandGlow,
             autoClose,
             carPlayWithoutSiri,
             quickLoader,

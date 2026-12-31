@@ -1,3 +1,5 @@
+> **Fork — `Ryyym3333/cyanide-rym`.** Based on Cyanide Terminus Beta 9 (`2.0.11`, commit `15ee928`). Adds **Dynamic Island Glow**; Cyanide's UI, icon and English UI are kept, and upstream credits/licenses are preserved. See [FORK-NOTES.md](FORK-NOTES.md) for details and the unsigned IPA build workflow. Fork downloads: [Releases](https://github.com/Ryyym3333/cyanide-rym/releases).
+
 ## Install
 
 **For iOS 27.0 to 27.2.1 only.** Check [Supported devices](#supported-devices) first.
@@ -93,6 +95,7 @@ in **OTA Updates** was tested on an iPhone 11 Pro with 27.2.1.
 | **Disable Icon Fly-In** | Skip the icon spring animation |
 | **Carrier Alias** | Your own names for your carriers, on one or two lines; only the label changes |
 | **Cylinder** | All 62 of Cylinder's page effects and nine more, played as you swipe between home screen pages |
+| **Dynamic Island Glow** | Colored rim and glow around the Dynamic Island, with adjustable width, intensity and optional pulse |
 | **Hide New App Dots** | No blue dot next to new or updated apps |
 | **Hide Dock Background** | No glass or blur behind the Dock icons |
 | **Hide Page Dots** | No page dots on the Home Screen; the Search button stays |

@@ -66,6 +66,7 @@
 #import "tweaks/switcher_autoclose.h"
 #import "tweaks/carrier_alias.h"
 #import "tweaks/cylinder.h"
+#import "tweaks/dynamicislandglow.h"
 #import "CarrierAliasViewController.h"
 #import "CylinderEffectsViewController.h"
 #import "AppPickerViewController.h"
@@ -637,6 +638,11 @@ NSString * const kSettingsCarrierAliasEnabled = @"CarrierAliasEnabled";
 NSString * const kSettingsCarrierAliasRules = @"CarrierAliasRules";
 NSString * const kSettingsCylinderEnabled = @"CylinderEnabled";
 NSString * const kSettingsCylinderEffect = @"CylinderEffect";
+NSString * const kSettingsDynamicIslandGlowEnabled = @"DynamicIslandGlowEnabled";
+NSString * const kSettingsDynamicIslandGlowColor = @"DynamicIslandGlowColor";
+NSString * const kSettingsDynamicIslandGlowWidth = @"DynamicIslandGlowWidth";
+NSString * const kSettingsDynamicIslandGlowIntensity = @"DynamicIslandGlowIntensity";
+NSString * const kSettingsDynamicIslandGlowPulse = @"DynamicIslandGlowPulse";
 NSString * const kSettingsSwitcherAutoCloseBundles = @"SwitcherAutoCloseBundles";
 NSString * const kSettingsInstallRightAway = @"InstallRightAway";
 NSString * const kSettingsFastLockXLiteEnabled = @"FastLockXLiteEnabled";
@@ -1176,6 +1182,15 @@ static bool settings_stop_cylinder_registered(BOOL springboardWillDie)
     return cylinder_stop_in_session();
 }
 
+static bool settings_stop_dynamicislandglow_registered(BOOL springboardWillDie)
+{
+    if (springboardWillDie) {
+        dynamicislandglow_forget_remote_state();
+        return false;
+    }
+    return dynamicislandglow_stop_in_session();
+}
+
 // Bundle IDs from the setting: separated by commas, spaces or new lines.
 static NSArray<NSString *> *settings_autoclose_bundles(NSUserDefaults *d)
 {
@@ -1318,6 +1333,8 @@ static void settings_each_springboard_cleanup_entry(void (^block)(const Settings
         { kSettingsCarrierAliasEnabled, "Carrier Alias", NULL, settings_stop_carrieralias_registered, carrieralias_forget_remote_state, NULL, NO, NO },
         // BOTH NO: it runs in SpringBoard on its own.
         { kSettingsCylinderEnabled, "Cylinder", NULL, settings_stop_cylinder_registered, cylinder_forget_remote_state, NULL, NO, NO },
+        // BOTH NO: a view/layer overlay that lives in SpringBoard on its own.
+        { kSettingsDynamicIslandGlowEnabled, "Dynamic Island Glow", NULL, settings_stop_dynamicislandglow_registered, dynamicislandglow_forget_remote_state, NULL, NO, NO },
         { kSettingsGravityLiteEnabled, "Gravity Lite", settings_request_gravitylite_stop, settings_stop_gravitylite_registered, gravitylite_forget_remote_state, NULL, YES, YES },
         { kSettingsThemerEnabled, "Themer", settings_request_themer_stop, settings_stop_themer_registered, themer_forget_remote_state, settings_themer_running, YES, YES },
         { kSettingsSnowBoardLiteEnabled, "SnowBoard Lite", NULL, settings_stop_themer_registered, themer_forget_remote_state, NULL, YES, YES },
@@ -1674,6 +1691,7 @@ static NSSet<NSString *> *settings_springboard_oneshot_keys(void)
             kSettingsSwitcherAutoCloseEnabled,
             kSettingsCarrierAliasEnabled,
             kSettingsCylinderEnabled,
+            kSettingsDynamicIslandGlowEnabled,
             kSettingsDSDisableAppLibrary,
             kSettingsDSDisableIconFlyIn,
             kSettingsDSHideNewAppDots,
@@ -9432,6 +9450,32 @@ static bool settings_refit_cylinder(NSUserDefaults *d)
     return ok;
 }
 
+static BOOL settings_key_is_dynamicislandglow(NSString *key)
+{
+    return [key isEqualToString:kSettingsDynamicIslandGlowEnabled] ||
+           [key isEqualToString:kSettingsDynamicIslandGlowColor] ||
+           [key isEqualToString:kSettingsDynamicIslandGlowWidth] ||
+           [key isEqualToString:kSettingsDynamicIslandGlowIntensity] ||
+           [key isEqualToString:kSettingsDynamicIslandGlowPulse];
+}
+
+static bool settings_apply_dynamicislandglow(NSUserDefaults *d)
+{
+    NSString *color = [d stringForKey:kSettingsDynamicIslandGlowColor];
+    if (color.length == 0) color = @"#00E5FF";
+    NSInteger width = [d integerForKey:kSettingsDynamicIslandGlowWidth];
+    if (width < 1) width = 4;
+    if (width > 20) width = 20;
+    NSInteger intensity = [d integerForKey:kSettingsDynamicIslandGlowIntensity];
+    if (intensity < 0) intensity = 0;
+    if (intensity > 100) intensity = 100;
+    BOOL pulse = [d boolForKey:kSettingsDynamicIslandGlowPulse];
+    bool ok = dynamicislandglow_apply_in_session(color, width, intensity, pulse);
+    settings_mark_tweak_applied(kSettingsDynamicIslandGlowEnabled,
+                                ok && [d boolForKey:kSettingsDynamicIslandGlowEnabled]);
+    return ok;
+}
+
 static BOOL settings_key_is_autoclose(NSString *key)
 {
     return [key isEqualToString:kSettingsSwitcherAutoCloseEnabled];
@@ -10069,6 +10113,40 @@ static void settings_schedule_live_apply_for_key(NSString *key)
         return;
     }
 
+    if (settings_key_is_dynamicislandglow(key)) {
+        const BOOL on = [d boolForKey:kSettingsDynamicIslandGlowEnabled];
+        if (!on) {
+            // Without an open SpringBoard session, keep the applied marker so
+            // the next Run removes the overlay through disabled-tweak cleanup.
+            if (!g_springboard_rc_ready) return;
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                @synchronized (settings_rc_lock()) {
+                    if (settings_cleanup_in_progress() || !g_springboard_rc_ready) return;
+                    bool ok = dynamicislandglow_stop_in_session();
+                    if (ok) settings_mark_tweak_applied(kSettingsDynamicIslandGlowEnabled, NO);
+                    printf("[SETTINGS] live Dynamic Island Glow stop result=%d\n", ok);
+                }
+                settings_notify_package_queue_changed_async();
+            });
+            return;
+        }
+        // Any change (including the master toggle) needs a fresh apply so the
+        // installer/queue reflects that the active look is out of date.
+        settings_mark_tweak_applied(kSettingsDynamicIslandGlowEnabled, NO);
+        settings_notify_package_queue_changed_async();
+        if (!g_springboard_rc_ready) return;
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{
+            @synchronized (settings_rc_lock()) {
+                if (settings_cleanup_in_progress() || !g_springboard_rc_ready ||
+                    ![d boolForKey:kSettingsDynamicIslandGlowEnabled]) return;
+                bool ok = settings_apply_dynamicislandglow(d);
+                printf("[SETTINGS] live Dynamic Island Glow apply result=%d\n", ok);
+            }
+            settings_notify_package_queue_changed_async();
+        });
+        return;
+    }
+
     if (settings_key_is_carrieralias(key)) {
         if ([d boolForKey:kSettingsCarrierAliasEnabled] && g_springboard_rc_ready) {
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
@@ -10666,6 +10744,11 @@ void settings_register_defaults(void)
         kSettingsCarrierAliasRules: @[],
         kSettingsCylinderEnabled: @NO,
         kSettingsCylinderEffect: @"Cube",
+        kSettingsDynamicIslandGlowEnabled: @NO,
+        kSettingsDynamicIslandGlowColor: @"#00E5FF",
+        kSettingsDynamicIslandGlowWidth: @4,
+        kSettingsDynamicIslandGlowIntensity: @85,
+        kSettingsDynamicIslandGlowPulse: @NO,
         kSettingsSwitcherAutoCloseBundles: @"",
         kSettingsInstallRightAway: @YES,
 
@@ -10903,6 +10986,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL runAutoClose = settings_enabled_tweak_should_run(d, kSettingsSwitcherAutoCloseEnabled, springBoardPendingOnly);
             BOOL runCarrierAlias = settings_enabled_tweak_should_run(d, kSettingsCarrierAliasEnabled, springBoardPendingOnly);
             BOOL runCylinder = settings_enabled_tweak_should_run(d, kSettingsCylinderEnabled, springBoardPendingOnly);
+            BOOL runDynamicIslandGlow = settings_enabled_tweak_should_run(d, kSettingsDynamicIslandGlowEnabled, springBoardPendingOnly);
             BOOL runThemer = settings_enabled_tweak_should_run(d, kSettingsThemerEnabled, springBoardPendingOnly);
             BOOL runSnowBoardLite = settings_enabled_tweak_should_run(d, kSettingsSnowBoardLiteEnabled, springBoardPendingOnly);
             BOOL runLiveWP = settings_enabled_tweak_should_run(d, kSettingsLiveWPEnabled, springBoardPendingOnly);
@@ -10946,7 +11030,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                 forceSpringBoardRefresh = NO;
                 if (runCarPlaySiri) resetPowercuff = NO;
             }
-            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runNiceBarLite || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runCylinder || runCarrierAlias || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
+            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runNiceBarLite || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runCylinder || runDynamicIslandGlow || runCarrierAlias || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
             BOOL needsSpringBoard = needsSpringBoardWork || forceSpringBoardRefresh;
             if (oneConnection && needsSpringBoard && runPowercuff && !settings_tweak_needs_apply(kSettingsPowercuffEnabled)) {
                 runPowercuff = NO;   // a full run; it's still in effect
@@ -10991,6 +11075,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (runAutoClose) total++;
             if (runCarrierAlias) total++;
             if (runCylinder) total++;
+            if (runDynamicIslandGlow) total++;
             if (runStageStrip) total++;
             if (runFastLockXLite) total++;
             if (runQuickLoader) total++;
@@ -11015,6 +11100,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (runAutoClose) [enabledTweaks addObject:@"switcher-autoclose"];
             if (runCarrierAlias) [enabledTweaks addObject:@"carrier-alias"];
             if (runCylinder) [enabledTweaks addObject:@"cylinder"];
+            if (runDynamicIslandGlow) [enabledTweaks addObject:@"dynamic-island-glow"];
             if (runGravityLite) [enabledTweaks addObject:[NSString stringWithFormat:@"gravity(%ld%%)", (long)[d integerForKey:kSettingsGravityLiteMagnitudePct]]];
             if (runCarPlaySiri) [enabledTweaks addObject:@"carplay-without-siri"];
             if (runPowercuff) [enabledTweaks addObject:[NSString stringWithFormat:@"power(%@)", [d stringForKey:kSettingsPowercuffLevel] ?: @"nominal"]];
@@ -11908,6 +11994,17 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                                                     ok && [d boolForKey:kSettingsCarrierAliasEnabled]);
                         printf("[SETTINGS] Carrier Alias result=%d\n", ok);
                         if (!ok) [runWarnings addObject:@"Carrier Alias"];
+                    }
+
+                    if ((sessionLost = settings_run_session_lost_locked())) {
+                        runCompletionMessage = sessionLost;
+                        return;
+                    }
+                    if (runDynamicIslandGlow) {
+                        settings_progress(&step, total, "Adding Dynamic Island glow");
+                        bool ok = settings_apply_dynamicislandglow(d);
+                        printf("[SETTINGS] Dynamic Island Glow result=%d\n", ok);
+                        if (!ok) [runWarnings addObject:@"Dynamic Island Glow"];
                     }
 
                     if ((sessionLost = settings_run_session_lost_locked())) {
@@ -17983,6 +18080,35 @@ static const NSInteger kPasscodePreviewRow = 1;
     ];
 }
 
+- (NSArray<NSDictionary *> *)dynamicIslandGlowRows
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *color = [d stringForKey:kSettingsDynamicIslandGlowColor];
+    if (color.length == 0) color = @"#00E5FF";
+    BOOL applied = [d boolForKey:kSettingsDynamicIslandGlowEnabled] &&
+                   settings_tweak_is_applied(kSettingsDynamicIslandGlowEnabled);
+    return @[
+        @{ @"kind": @"info",
+           @"title": applied ? @"Dynamic Island Glow: Active" : @"Dynamic Island Glow",
+           @"subtitle": @"Adds a colored rim and glow around the Dynamic Island. Stays after Cyanide closes; a respring removes it until the next run." },
+        @{ @"kind": @"color",
+           @"key": kSettingsDynamicIslandGlowColor,
+           @"title": @"Glow Color",
+           @"subtitle": @"The rim and outer glow use this color." },
+        @{ @"kind": @"slider",
+           @"key": kSettingsDynamicIslandGlowWidth,
+           @"title": @"Rim Width",
+           @"min": @1, @"max": @16, @"step": @1, @"unit": @" pt" },
+        @{ @"kind": @"slider",
+           @"key": kSettingsDynamicIslandGlowIntensity,
+           @"title": @"Glow Intensity",
+           @"min": @0, @"max": @100, @"step": @5, @"unit": @"%" },
+        @{ @"key": kSettingsDynamicIslandGlowPulse,
+           @"title": @"Pulse Glow",
+           @"subtitle": @"Slowly breathe the outer glow." },
+    ];
+}
+
 - (void)presentCylinderPicker
 {
     __weak typeof(self) weakSelf = self;
@@ -18170,6 +18296,12 @@ static const NSInteger kPasscodePreviewRow = 1;
         [out addObject:@{@"title": @"Video", @"value": settings_livewp_video_detail()}];
     } else if (section == SectionLocationSim) {
         [out addObject:@{@"title": @"Target", @"value": settings_location_sim_target_summary(d)}];
+    } else if (section == SectionDynamicIslandGlow) {
+        NSString *color = [d stringForKey:kSettingsDynamicIslandGlowColor] ?: @"#00E5FF";
+        [out addObject:@{@"title": @"Color", @"value": color.uppercaseString}];
+        [out addObject:@{@"title": @"Rim width", @"value": [NSString stringWithFormat:@"%ld pt", (long)[d integerForKey:kSettingsDynamicIslandGlowWidth]]}];
+        [out addObject:@{@"title": @"Intensity", @"value": [NSString stringWithFormat:@"%ld%%", (long)[d integerForKey:kSettingsDynamicIslandGlowIntensity]]}];
+        [out addObject:@{@"title": @"Pulse", @"value": [d boolForKey:kSettingsDynamicIslandGlowPulse] ? @"On" : @"Off"}];
     } else if (section == SectionGravityLite) {
         [out addObject:@{@"title": @"Dock",         @"value": [d boolForKey:kSettingsGravityLiteDockEnabled] ? @"Included" : @"Home only"}];
         [out addObject:@{@"title": @"Strength",     @"value": [NSString stringWithFormat:@"%ld%%", (long)[d integerForKey:kSettingsGravityLiteMagnitudePct]]}];
@@ -18216,6 +18348,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         case SectionSwitcherAutoClose: return self.switcherAutoCloseRows;
         case SectionCarrierAlias: return self.carrierAliasRows;
         case SectionCylinder: return self.cylinderRows;
+        case SectionDynamicIslandGlow: return self.dynamicIslandGlowRows;
         case SectionLiveWP: return self.liveWPRows;
         case SectionQuickLoader: return self.quickLoaderRows;
         case SectionRepoTweaks: return self.repoTweaksRows;
@@ -18247,6 +18380,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         @{ @"title": @"Auto-Close Switcher Cards", @"icon": @"rectangle.stack.badge.minus",  @"color": [UIColor systemRedColor],    @"section": @(SectionSwitcherAutoClose) },
         @{ @"title": @"Carrier Alias",      @"icon": @"simcard.2",                           @"color": [UIColor systemGreenColor],  @"section": @(SectionCarrierAlias) },
         @{ @"title": @"Cylinder",           @"icon": @"cube.transparent",                    @"color": [UIColor systemIndigoColor], @"section": @(SectionCylinder) },
+        @{ @"title": @"Dynamic Island Glow", @"icon": @"sparkles",                            @"color": [UIColor systemPinkColor],   @"section": @(SectionDynamicIslandGlow) },
         @{ @"title": @"Location Simulator", @"icon": @"location.fill",                       @"color": [UIColor systemGreenColor],  @"section": @(SectionLocationSim) },
         @{ @"title": @"SnowBoard Lite",     @"icon": @"square.stack.3d.up.fill",             @"color": [UIColor systemCyanColor],   @"section": @(SectionSnowBoardLite) },
         @{ @"title": @"LiveWP",             @"icon": @"play.rectangle.fill",                 @"color": [UIColor systemPurpleColor], @"section": @(SectionLiveWP) },
@@ -18571,6 +18705,10 @@ static BOOL settings_is_mte_hidden_tool(NSDictionary *row)
     if (s == SectionCylinder) {
         return @"Pages move in 3D while you swipe between them.\n\n"
                @"Run Cyanide after choosing, and keep it open with the screen on until the run finishes. New icons and pages get the effect too; run it again after moving many icons, adding widgets or changing the size of the home screen grid. A respring removes it until the next run.";
+    }
+    if (s == SectionDynamicIslandGlow) {
+        return @"Draws a colored rim and soft glow around the Dynamic Island.\n\n"
+               @"Pick any color, rim width, glow intensity and optional pulse. Run Cyanide after changing the look, and keep it open with the screen on until the run finishes. The glow stays after Cyanide closes; a respring removes it until the next run. Turning the tweak off and running Cyanide removes the glow without a respring.";
     }
     if (s == SectionCarrierAlias) {
         return @"Shows your own names for your carriers. A name follows the carrier, not the SIM slot, so it stays right when eSIMs trade places. "
@@ -21367,6 +21505,37 @@ void cyanide_present_contact(UIViewController *host)
         return cell;
     }
 
+    if ([kind isEqualToString:@"color"]) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"settings-color"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                         reuseIdentifier:@"settings-color"];
+            cell.detailTextLabel.numberOfLines = 0;
+        }
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.userInteractionEnabled = supported;
+        cell.contentConfiguration = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.textLabel.text = CyanideLocalized(row[@"title"]);
+        cell.textLabel.textColor = supported ? UIColor.labelColor : UIColor.tertiaryLabelColor;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+
+        NSString *key = row[@"key"];
+        NSString *hex = settings_string_or_empty([d stringForKey:key]);
+        if (hex.length == 0) hex = @"#00E5FF";
+        cell.detailTextLabel.text = hex.uppercaseString;
+        cell.detailTextLabel.textColor = supported ? UIColor.secondaryLabelColor : UIColor.tertiaryLabelColor;
+
+        UIColorWell *well = [[UIColorWell alloc] init];
+        well.enabled = supported;
+        well.supportsAlpha = NO;
+        well.selectedColor = colorFromHexString(hex);
+        well.tag = (indexPath.section << 16) | indexPath.row;
+        [well addTarget:self action:@selector(settingsColorWellChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = well;
+        return cell;
+    }
+
     if ([kind isEqualToString:@"text"]) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"settings-text"];
         if (!cell) {
@@ -21932,7 +22101,11 @@ void cyanide_present_contact(UIViewController *host)
         return;
     }
     if (settings_key_affects_package_state(key)) {
-        if (!sender.isOn) settings_mark_tweak_applied(key, NO);
+        // Dynamic Island Glow keeps its applied marker until the overlay is
+        // actually removed; otherwise a toggle-off without an open session
+        // would forget that the last run left a view in SpringBoard.
+        if (!sender.isOn && ![key isEqualToString:kSettingsDynamicIslandGlowEnabled])
+            settings_mark_tweak_applied(key, NO);
         settings_notify_package_queue_changed_async();
     }
     if ([key isEqualToString:kSettingsSBCHideLabels]) {
@@ -21970,6 +22143,30 @@ void cyanide_present_contact(UIViewController *host)
     NSString *unit = objc_getAssociatedObject(sender, "cyanideUnit") ?: @"";
     if (valueLabel) {
         valueLabel.text = [NSString stringWithFormat:@"%ld%@", (long)value, unit];
+    }
+}
+
+- (void)settingsColorWellChanged:(UIColorWell *)sender
+{
+    if (!settings_device_supported()) return;
+    NSDictionary *row = [self rowForTag:sender.tag];
+    if (!row) return;
+    NSString *key = row[@"key"];
+    if (key.length == 0) return;
+
+    NSString *hex = [hexStringFromColor(sender.selectedColor) uppercaseString];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:hex forKey:key];
+    [d synchronize];
+    printf("[SETTINGS] color %s=%s\n", key.UTF8String, hex.UTF8String);
+    settings_note_package_configuration_changed(key);
+    settings_schedule_live_apply_for_key(key);
+    [self presentApplyLogIfRunning];
+
+    UIView *view = sender.superview;
+    while (view && ![view isKindOfClass:UITableViewCell.class]) view = view.superview;
+    if ([view isKindOfClass:UITableViewCell.class]) {
+        ((UITableViewCell *)view).detailTextLabel.text = hex;
     }
 }
 
@@ -23139,6 +23336,10 @@ void cyanide_present_contact(UIViewController *host)
     if (indexPath.section == SectionCylinder) {
         NSDictionary *row = [self rowsForSection:indexPath.section][indexPath.row];
         if ([row[@"action"] isEqualToString:@"cylinder-pick"]) [self presentCylinderPicker];
+        return;
+    }
+
+    if (indexPath.section == SectionDynamicIslandGlow) {
         return;
     }
 
