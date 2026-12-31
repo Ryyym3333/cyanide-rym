@@ -266,27 +266,10 @@ static bool dig_view_on_screen_in_window(uint64_t view, uint64_t window)
 
 #pragma mark - Glow view
 
-// Halo geometry. The system pill may be drawn by a view above or below the
-// candidate, and its rounded mask can clip anything inside the view, so the
-// glow is drawn strictly OUTSIDE the island's bounds: a ring view whose
-// rounded-corner center is cut out of a solid colored background (a CAShapeLayer
-// even-odd mask). The rim therefore traces the island's outer edge no matter
-// which subview owns the pill, and the outer shadow extends the glow outward.
-static CGRect dig_halo_frame_for_bounds(CGRect bounds, NSInteger width,
-                                        double intensityPct, CGRect *holeOut)
-{
-    double grow = (double)width + 2.0 + intensityPct * 0.14;
-    if (grow > 30.0) grow = 30.0;
-    CGRect frame = CGRectInset(bounds, -grow, -grow);
-    if (holeOut) {
-        *holeOut = CGRectMake(bounds.origin.x + grow, bounds.origin.y + grow,
-                              bounds.size.width, bounds.size.height);
-    }
-    return frame;
-}
-
-// Builds the view: a solid color layer with the island's rounded rectangle cut
-// out with an even-odd CAShapeLayer mask, plus a matching colored shadow.
+// The halo is a transparent view, larger than the island by `width` on every
+// side, containing one CAShapeLayer: an outer rounded rect minus the island's
+// rounded rect (even-odd). Only that ring is filled with color; the island's
+// area stays completely transparent. Its shadow provides the outer glow.
 static uint64_t dig_make_halo(CGRect frame, CGRect hole, NSInteger width,
                               double intensityPct, uint64_t color, BOOL pulse)
 {
@@ -306,43 +289,40 @@ static uint64_t dig_make_halo(CGRect frame, CGRect hole, NSInteger width,
     if (r_is_objc_ptr(clearColor)) r_msg2_main(view, "setBackgroundColor:", clearColor, 0, 0, 0);
     dig_send_rect_main(view, "setFrame:", frame);
 
-    uint64_t layer = r_msg2_main(view, "layer", 0, 0, 0, 0);
-    if (!r_is_objc_ptr(layer)) { r_release(view); return 0; }
+    uint64_t viewLayer = r_msg2_main(view, "layer", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(viewLayer)) { r_release(view); return 0; }
+    r_msg2_main(viewLayer, "setMasksToBounds:", 0, 0, 0, 0);
 
-    static const char kColorKey = 0;
-    static const char kPathKey = 0;
-    if (r_is_objc_ptr(color)) {
+    // Keep the color and path objects alive for the lifetime of the ring view.
+    uint64_t colorKey = r_nsstr_retained("cyanideIslandGlowColor");
+    if (r_is_objc_ptr(color) && r_is_objc_ptr(colorKey)) {
         r_dlsym_call(R_TIMEOUT, "objc_setAssociatedObject",
-                     view, &kColorKey, color, 1, 0, 0, 0, 0);
+                     view, colorKey, color, 1, 0, 0, 0, 0);
     }
-    uint64_t cgColor = r_is_objc_ptr(color) ? r_msg2_main(color, "CGColor", 0, 0, 0, 0) : 0;
-
-    CGFloat cornerRadius = hole.size.height / 2.0;
-    if (cornerRadius > hole.size.width / 2.0) cornerRadius = hole.size.width / 2.0;
-    if (cornerRadius < 1.0) cornerRadius = 1.0;
+    if (r_is_objc_ptr(colorKey)) r_release(colorKey);
 
     CGRect outerLocal = CGRectMake(0.0, 0.0, frame.size.width, frame.size.height);
     CGRect holeLocal = CGRectMake(hole.origin.x - frame.origin.x,
                                   hole.origin.y - frame.origin.y,
                                   hole.size.width, hole.size.height);
-    double grow = holeLocal.origin.x;
-    double outerRadius = cornerRadius + grow;
 
-    // Ring fill: even-odd path of the outer rounded rect minus the island pill.
+    CGFloat innerRadius = hole.size.height / 2.0;
+    if (innerRadius > hole.size.width / 2.0) innerRadius = hole.size.width / 2.0;
+    if (innerRadius < 1.0) innerRadius = 1.0;
+    double grow = holeLocal.origin.x;
+    if (grow < 0.0) grow = 0.0;
+    double outerRadius = innerRadius + grow;
+
     uint64_t Class = r_class("UIBezierPath");
-    uint64_t outerPath = 0, ringPath = 0;
+    uint64_t ringPath = 0;
     if (r_is_objc_ptr(Class)) {
-        outerPath = r_msg2_main_raw(Class, "bezierPathWithRoundedRect:cornerRadius:",
-                                    &outerLocal, sizeof(outerLocal),
-                                    &outerRadius, sizeof(outerRadius),
-                                    NULL, 0, NULL, 0);
         ringPath = r_msg2_main_raw(Class, "bezierPathWithRoundedRect:cornerRadius:",
                                    &outerLocal, sizeof(outerLocal),
                                    &outerRadius, sizeof(outerRadius),
                                    NULL, 0, NULL, 0);
         uint64_t innerPath = r_msg2_main_raw(Class, "bezierPathWithRoundedRect:cornerRadius:",
                                              &holeLocal, sizeof(holeLocal),
-                                             &cornerRadius, sizeof(cornerRadius),
+                                             &innerRadius, sizeof(innerRadius),
                                              NULL, 0, NULL, 0);
         if (r_is_objc_ptr(ringPath) && r_is_objc_ptr(innerPath)) {
             r_msg2_main(ringPath, "appendPath:", innerPath, 0, 0, 0);
@@ -350,58 +330,46 @@ static uint64_t dig_make_halo(CGRect frame, CGRect hole, NSInteger width,
             ringPath = 0;
         }
     }
-    if (r_is_objc_ptr(ringPath)) {
-        uint64_t shapeCls = r_class("CAShapeLayer");
-        uint64_t ringLayer = r_is_objc_ptr(shapeCls)
-            ? r_msg2_main(shapeCls, "layer", 0, 0, 0, 0) : 0;
-        if (r_is_objc_ptr(ringLayer)) {
-            uint64_t ringCGPath = r_msg2_main(ringPath, "CGPath", 0, 0, 0, 0);
-            if (ringCGPath) r_msg2_main(ringLayer, "setPath:", ringCGPath, 0, 0, 0);
-            r_msg2_main(ringLayer, "setFillRule:", 1, 0, 0, 0);   // kCAFillRuleEvenOdd
-            if (cgColor) r_msg2_main(ringLayer, "setFillColor:", cgColor, 0, 0, 0);
-            dig_send_rect_main(ringLayer, "setFrame:", outerLocal);
-            r_msg2_main(layer, "insertSublayer:atIndex:", ringLayer, 0, 0, 0);
-        }
-        r_dlsym_call(R_TIMEOUT, "objc_setAssociatedObject",
-                     view, &kPathKey, ringPath, 1, 0, 0, 0, 0);
+    if (!r_is_objc_ptr(ringPath)) {
+        // Without the even-odd path, a plain rounded-rect border cannot cover
+        // the island; do nothing rather than risk filling the screen.
+        r_release(view);
+        return 0;
     }
 
-    // Outer glow: a halo sublayer under the ring, filled with the outer rounded
-    // rect (the island's pill area is the ring's hole, not covered), with a
-    // colored shadow. Being a sublayer of its own, its shadow extends outside
-    // the view and is not clipped by anything.
-    double shadowRadius = 4.0 + (double)width * 1.5 + intensityPct * 0.12;
-    if (shadowRadius > 36.0) shadowRadius = 36.0;
+    uint64_t shapeCls = r_class("CAShapeLayer");
+    uint64_t ringLayer = r_is_objc_ptr(shapeCls)
+        ? r_msg2_main(shapeCls, "layer", 0, 0, 0, 0) : 0;
+    uint64_t cgColor = r_is_objc_ptr(color) ? r_msg2_main(color, "CGColor", 0, 0, 0, 0) : 0;
+
+    double shadowRadius = 2.5 + (double)width * 1.4 + intensityPct * 0.09;
+    if (shadowRadius > 20.0) shadowRadius = 20.0;
     float shadowOpacity = (float)intensityPct / 100.0f;
-    uint64_t shapeCls2 = r_class("CAShapeLayer");
-    uint64_t glowLayer = r_is_objc_ptr(shapeCls2)
-        ? r_msg2_main(shapeCls2, "layer", 0, 0, 0, 0) : 0;
-    if (r_is_objc_ptr(glowLayer) && r_is_objc_ptr(outerPath)) {
-        uint64_t outerCGPath = r_msg2_main(outerPath, "CGPath", 0, 0, 0, 0);
-        if (outerCGPath) {
-            r_msg2_main(glowLayer, "setPath:", outerCGPath, 0, 0, 0);
-            if (cgColor) {
-                r_msg2_main(glowLayer, "setFillColor:", cgColor, 0, 0, 0);
-                r_msg2_main(glowLayer, "setShadowColor:", cgColor, 0, 0, 0);
-            }
-            dig_send_rect_main(glowLayer, "setFrame:", outerLocal);
-            r_msg2_main(layer, "addSublayer:", glowLayer, 0, 0, 0);
-            uint64_t continuous = r_nsstr_retained("continuous");
-            if (r_is_objc_ptr(continuous)) {
-                r_msg2_main(glowLayer, "setCornerCurve:", continuous, 0, 0, 0);
-                r_release(continuous);
-            }
-            dig_send_double_main(glowLayer, "setCornerRadius:", outerRadius);
-            dig_send_float_main(glowLayer, "setShadowOpacity:", shadowOpacity);
-            dig_send_double_main(glowLayer, "setShadowRadius:", shadowRadius);
-            dig_send_size_main(glowLayer, "setShadowOffset:", CGSizeMake(0.0, 0.0));
-            r_msg2_main(glowLayer, "setMasksToBounds:", 0, 0, 0, 0);
-            dig_apply_pulse(glowLayer, shadowOpacity, pulse);
+
+    if (r_is_objc_ptr(ringLayer)) {
+        uint64_t cgPath = r_msg2_main(ringPath, "CGPath", 0, 0, 0, 0);
+        if (cgPath) r_msg2_main(ringLayer, "setPath:", cgPath, 0, 0, 0);
+        r_msg2_main(ringLayer, "setFillRule:", 1, 0, 0, 0);   // kCAFillRuleEvenOdd
+        if (cgColor) {
+            r_msg2_main(ringLayer, "setFillColor:", cgColor, 0, 0, 0);
+            r_msg2_main(ringLayer, "setShadowColor:", cgColor, 0, 0, 0);
         }
+        dig_send_rect_main(ringLayer, "setFrame:", outerLocal);
+        r_msg2_main(ringLayer, "setMasksToBounds:", 0, 0, 0, 0);
+        dig_send_float_main(ringLayer, "setShadowOpacity:", shadowOpacity);
+        dig_send_double_main(ringLayer, "setShadowRadius:", shadowRadius);
+        dig_send_size_main(ringLayer, "setShadowOffset:", CGSizeMake(0.0, 0.0));
+        r_msg2_main(viewLayer, "addSublayer:", ringLayer, 0, 0, 0);
+        dig_apply_pulse(ringLayer, shadowOpacity, pulse);
     }
-    // The outer glow sublayer is added before the ring sublayer so the solid
-    // rim sits on top of its own shadow.
-    dig_send_double_main(layer, "setZPosition:", 1000.0);
+
+    uint64_t pathKey = r_nsstr_retained("cyanideIslandGlowPath");
+    if (r_is_objc_ptr(pathKey)) {
+        r_dlsym_call(R_TIMEOUT, "objc_setAssociatedObject",
+                     view, pathKey, ringPath, 1, 0, 0, 0, 0);
+        r_release(pathKey);
+    }
+    dig_send_double_main(viewLayer, "setZPosition:", 1000.0);
     return view;
 }
 
@@ -413,10 +381,8 @@ static bool dig_add_halo_to_view(uint64_t candidate, uint64_t color,
     CGRect bounds;
     if (!dig_bounds(candidate, &bounds)) return false;
     if (bounds.size.width < 8.0 || bounds.size.height < 6.0) return false;
-    CGRect hole = CGRectZero;
-    CGRect haloFrame = dig_halo_frame_for_bounds(bounds, width, intensityPct, &hole);
-
-    uint64_t halo = dig_make_halo(haloFrame, hole, width, intensityPct, color, pulse);
+    CGRect haloFrame = CGRectInset(bounds, -(double)width, -(double)width);
+    uint64_t halo = dig_make_halo(haloFrame, bounds, width, intensityPct, color, pulse);
     if (!r_is_objc_ptr(halo)) return false;
     r_msg2_main(candidate, "addSubview:", halo, 0, 0, 0);
     r_msg2_main(candidate, "bringSubviewToFront:", halo, 0, 0, 0);
@@ -433,12 +399,8 @@ static bool dig_add_halo_to_window(uint64_t window, uint64_t sourceView,
     CGRect sourceFrame;
     if (!dig_window_frame(sourceView, &sourceFrame)) return false;
     if (sourceFrame.size.width < 8.0 || sourceFrame.size.height < 6.0) return false;
-    // A window's own coordinate space is its scene; convertRect:toView:nil
-    // already yields window coordinates (origin included).
-    CGRect hole = CGRectZero;
-    CGRect haloFrame = dig_halo_frame_for_bounds(sourceFrame, width, intensityPct, &hole);
-
-    uint64_t halo = dig_make_halo(haloFrame, hole, width, intensityPct, color, pulse);
+    CGRect haloFrame = CGRectInset(sourceFrame, -(double)width, -(double)width);
+    uint64_t halo = dig_make_halo(haloFrame, sourceFrame, width, intensityPct, color, pulse);
     if (!r_is_objc_ptr(halo)) return false;
     r_msg2_main(window, "addSubview:", halo, 0, 0, 0);
     r_msg2_main(window, "bringSubviewToFront:", halo, 0, 0, 0);
